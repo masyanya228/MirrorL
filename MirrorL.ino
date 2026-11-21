@@ -9,6 +9,17 @@
 //  - двигает левое зеркало через L298N (IN1..IN4 = пины 4..7)
 // ============================================================
 
+// ===================== конфигурация подключения =====================
+// JOY_CFG: четыре нибла в порядке HL, VL, HR, VR (от младшего).
+//   биты 0-2 - номер входа (индекс в PINS), бит 3 - инверсия оси (1: HIGH = Left/Down, LOW = Right/Up).
+//   Вход C - оставшийся.
+const uint16_t JOY_CFG = 0x1032;
+// POT_CFG: бит 0 - поменять потенциометры местами (V = A6, H = A7; при 1 наоборот),
+//   бит 1 - SIGN_V (1 - показание растёт при движении вверх), бит 2 - SIGN_H (1 - растёт при движении вправо).
+const uint8_t POT_CFG = 0x05;
+// MOTOR_CFG: младший нибл - V_FWD, старший - H_FWD (старший нибл PORTD); REV = инверсия FWD.
+const uint8_t MOTOR_CFG = 0x21;
+
 // ===================== пины и CAN =====================
 #define CS1 10
 #define INT1 2
@@ -20,12 +31,13 @@
 #define MCP_BITMOD 0x05
 #define REG_CANCTRL 0x0F
 #define DIAG_CMD_ID  0x99UL        // M -> L: команда самодиагностики
-#define DIAG_TX_ID   0x98UL        // L -> M: результаты самодиагностики (этапы 1,2)
+#define DIAG_TX_ID   0x98UL        // L -> M: результаты самодиагностики
+#define DIAG_CFG_ID  0x96UL        // L -> M: текущая конфигурация (JOY_CFG, POT_CFG, MOTOR_CFG)
 #define DIAG_TIMEOUT_MS 500        // нет 0x99 дольше этого времени - выход из режима
 #define DIAG_MOVE_MAX_MS 12000     // макс. непрерывное движение оси в диагностике
 
-#define PIN_POT_V     A6
-#define PIN_POT_H     A7
+#define PIN_POT_V     ((POT_CFG & 0x01) ? A7 : A6)
+#define PIN_POT_H     ((POT_CFG & 0x01) ? A6 : A7)
 
 MCP_CAN CAN1(CS1);
 
@@ -52,8 +64,8 @@ const uint8_t MAX_FRAMES_LOOP = 4;  // кадров CAN за один прохо
 const uint8_t COUNTER_BYTE = 2;     // счётчик кадра в M_ID
 
 // MoveVertical(true) / MoveHorizontal(true): показание потенциометра растёт, если SIGN = +1
-const int8_t SIGN_V = +1;  // true = UP
-const int8_t SIGN_H = +1;  // true = RIGHT
+const int8_t SIGN_V = (POT_CFG & 0x02) ? +1 : -1;  // true = UP
+const int8_t SIGN_H = (POT_CFG & 0x04) ? +1 : -1;  // true = RIGHT
 
 // ===================== типы =====================
 enum Slot  : uint8_t { S_M1, S_M2, S_LAST, S_MR };
@@ -70,7 +82,8 @@ const uint8_t AX_V = 0, AX_H = 1;
 // Пины 4..7 = PD4..PD7: состояние пишется одной операцией в порт,
 // режим хранится в одной переменной, поэтому два мотора одновременно включить нельзя.
 //                                   STOP  V_FWD V_REV H_FWD H_REV
-const uint8_t MOTOR_BITS[5] = { 0x00, 0x20, 0xD0, 0xE0, 0x10 };
+const uint8_t MOTOR_BITS[5] = { 0x00, (uint8_t)((MOTOR_CFG & 0x0F) << 4), (uint8_t)(~MOTOR_CFG << 4),
+                                (uint8_t)(MOTOR_CFG & 0xF0), (uint8_t)(~MOTOR_CFG & 0xF0) };
 Motor motorMode = M_STOP;
 bool motorActive = false;
 
@@ -361,6 +374,7 @@ void applyJoyDirs() {
 //   байт 1: сдвиг потенциометра H (int8, пик с макс. модулем от базы этапа)
 //   байт 2: сдвиг потенциометра V (int8, то же)
 //   байт 3: счётчик кадра
+//   байт 4: состояние пяти входов джойстика (троичная упаковка, IDLE 0, LOW 1, HIGH 2; порядок входов как в PINS)
 bool diagActive = false;
 uint8_t diagStage = 0;
 unsigned long lastRx99 = 0;
@@ -370,6 +384,7 @@ bool dErr = false;
 uint8_t dBase[2] = { 0, 0 };
 int8_t dPeak[2] = { 0, 0 };
 uint8_t diagCnt = 0;
+uint8_t diagCfgCnt = 0;
 int8_t dAx = -1;       // текущая ось движения в диагностике
 bool dFwd = false, dLock = false;
 unsigned long dStart = 0;
@@ -398,6 +413,7 @@ void diagEnter(uint8_t stage) {
   linkDown = false;
   dAx = -1;
   dLock = false;
+  diagCfgCnt = 0;
   diagActive = true;
   Serial.println(F("DIAG on"));
   diagReset(stage);
@@ -567,14 +583,19 @@ bool sameAs(const Lvl *a, const Lvl *b) {
   return true;
 }
 
-// Возвращает 0..3 (вход), IDLE или -1 (неконсистентно)
+const uint8_t JOY_C = 10 - (JOY_CFG & 7) - ((JOY_CFG >> 4) & 7) - ((JOY_CFG >> 8) & 7) - ((JOY_CFG >> 12) & 7);
+
+uint8_t joyIn(uint8_t role) { return (JOY_CFG >> (role * 4)) & 0x07; }
+bool joyInv(uint8_t role) { return (JOY_CFG >> (role * 4)) & 0x08; }
+
+// Возвращает 0..3 (роль HL, VL, HR, VR), IDLE или -1 (неконсистентно)
 int8_t decode(const Lvl *s) {
   uint8_t active = 0, dir = 0;
   for (uint8_t i = 0; i < IDX_C; i++)
-    if (s[i] != L_MID) { active++; dir = i; }
+    if (s[joyIn(i)] != L_MID) { active++; dir = i; }
 
-  if (active == 0) return (s[IDX_C] == L_MID) ? IDLE : -1;
-  if (active == 1 && s[IDX_C] == ((s[dir] == L_GND) ? L_VCC : L_GND)) return dir;
+  if (active == 0) return (s[JOY_C] == L_MID) ? IDLE : -1;
+  if (active == 1 && s[JOY_C] == ((s[joyIn(dir)] == L_GND) ? L_VCC : L_GND)) return dir;
   return -1;
 }
 
@@ -591,8 +612,7 @@ void onAcceptedChange(unsigned long now) {
   if (dir == IDLE) {
     Serial.println(F("IDLE"));
   } else {
-    uint8_t side = (accepted[dir] == L_VCC);  // 1: RIGHT / UP
-    dir ^= 2;
+    uint8_t side = (accepted[joyIn(dir)] == L_VCC) ^ joyInv(dir);  // 1: RIGHT / UP
     joy = MASK[dir][side];
     if (dir == 0)      { joyAxis = AX_H; joyFwd = side; joyExp = side ? SIGN_H : -SIGN_H; }
     else if (dir == 1) { joyAxis = AX_V; joyFwd = side; joyExp = side ? SIGN_V : -SIGN_V; }
@@ -663,14 +683,31 @@ void sendFlags() {
   CAN1.sendMsgBuf(TX_ID, 0, 8, buf);
 }
 
+uint8_t packJoy() {
+  if (!haveAccepted) return 0;
+  uint8_t n = 0, m = 1;
+  for (uint8_t i = 0; i < N; i++) {
+    uint8_t c = (accepted[i] == L_MID) ? 0 : ((accepted[i] == L_GND) ? 1 : 2);
+    n += c * m;
+    m *= 3;
+  }
+  return n;
+}
+
+void sendDiagCfg() {
+  uint8_t b[4] = { (uint8_t)(JOY_CFG & 0xFF), (uint8_t)(JOY_CFG >> 8), POT_CFG, MOTOR_CFG };
+  CAN1.sendMsgBuf(DIAG_CFG_ID, 0, 4, b);
+}
+
 void sendDiag() {
-  uint8_t b[4];
+  uint8_t b[5];
   b[0] = (dSide ? 0x01 : 0) | (uint8_t)(dDirs << 1) | (dErr ? 0x20 : 0)
          | (SIGN_H > 0 ? 0x40 : 0) | (SIGN_V > 0 ? 0x80 : 0);
   b[1] = (uint8_t)dPeak[AX_H];
   b[2] = (uint8_t)dPeak[AX_V];
   b[3] = diagCnt++;
-  CAN1.sendMsgBuf(DIAG_TX_ID, 0, 4, b);
+  b[4] = packJoy();
+  CAN1.sendMsgBuf(DIAG_TX_ID, 0, 5, b);
 }
 
 // ===================== машина состояний =====================
@@ -965,6 +1002,9 @@ void loop() {
   if (canOk && now - lastTx >= TX_PERIOD_MS) {
     lastTx += TX_PERIOD_MS;
     sendFlags();
-    if (diagActive) sendDiag();
+    if (diagActive) {
+      sendDiag();
+      if (diagCfgCnt++ % 10 == 0) sendDiagCfg();
+    }
   }
 }
