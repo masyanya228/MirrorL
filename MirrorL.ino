@@ -152,79 +152,29 @@ uint16_t flags = 0;
 unsigned long lastTx = 0;
 
 // ===================== память (EEPROM) =====================
-// Две копии по 16 байт: 0..7 данные (V,H для M1,M2,резерв,резерв), 8 версия,
-// 9 статус (младшие 4 бита - валидность слотов, старшие - контрольная сумма).
-const uint8_t COPY_SIZE = 16;
-uint8_t mem[8];
-uint8_t validMask = 0;
-int8_t newestIdx = -1;
-uint8_t newestVer = 0;
-
-uint8_t memCheck(const uint8_t *data, uint8_t valid, uint8_t ver) {
-  uint8_t s = 0xA5;
-  for (uint8_t i = 0; i < 8; i++) s += data[i];
-  s += valid;
-  s += ver;
-  return (s ^ (s >> 4)) & 0x0F;
-}
+const uint8_t SLOT_MASK = 0x03;
+bool inRange(uint8_t v) { return v >= (RAW_MIN >> 2) && v <= (RAW_MAX >> 2); }
+#include "PositionStore.h"
+const uint8_t *const mem = Nv::current.pos;
 
 void loadMemory() {
-  uint8_t d[2][8], ver[2], vm[2];
-  bool ok[2];
-  for (uint8_t i = 0; i < 2; i++) {
-    uint8_t base = i * COPY_SIZE;
-    for (uint8_t j = 0; j < 8; j++) d[i][j] = EEPROM.read(base + j);
-    ver[i] = EEPROM.read(base + 8);
-    uint8_t stt = EEPROM.read(base + 9);
-    vm[i] = stt & 0x0F;
-    ok[i] = ((stt >> 4) == memCheck(d[i], vm[i], ver[i]));
-  }
-  int8_t pick = -1;
-  if (ok[0] && ok[1]) pick = ((int8_t)(ver[1] - ver[0]) > 0) ? 1 : 0;
-  else if (ok[0]) pick = 0;
-  else if (ok[1]) pick = 1;
-
-  if (pick < 0) {
-    memset(mem, 0, sizeof(mem));
-    validMask = 0; newestIdx = -1; newestVer = 0;
-    Serial.println(F("MEM empty"));
-    return;
-  }
-  memcpy(mem, d[pick], 8);
-  // Старые записи проверяем целиком, неиспользуемые слоты не переносим.
-  validMask = vm[pick] & 0x03;
-  memset(mem + 4, 0, 4);
-  newestIdx = pick;
-  newestVer = ver[pick];
+  Nv::load();
+  if (Nv::error) Serial.println(F("EEPROM fault"));
 }
-
-bool inRange(uint8_t v) { return v >= (RAW_MIN >> 2) && v <= (RAW_MAX >> 2); }
 
 bool isValid(uint8_t s) {
-  return (validMask & (1 << s)) && inRange(mem[s * 2]) && inRange(mem[s * 2 + 1]);
-}
-
-// порядок записи: данные, версия, статус (в неактуальную копию)
-void writeCopy() {
-  uint8_t idx = (newestIdx < 0) ? 0 : (1 - newestIdx);
-  uint8_t base = idx * COPY_SIZE;
-  uint8_t ver = newestVer + 1;
-  for (uint8_t j = 0; j < 8; j++) EEPROM.update(base + j, mem[j]);
-  EEPROM.update(base + 8, ver);
-  EEPROM.update(base + 9, (memCheck(mem, validMask, ver) << 4) | validMask);
-  newestIdx = idx;
-  newestVer = ver;
+  return !Nv::error && (Nv::current.mask & (1 << s))
+      && inRange(mem[s * 2]) && inRange(mem[s * 2 + 1]);
 }
 
 void commitSlot(uint8_t s, uint8_t v, uint8_t h) {
-  if ((validMask & (1 << s)) && mem[s * 2] == v && mem[s * 2 + 1] == h) return;
-  mem[s * 2] = v;
-  mem[s * 2 + 1] = h;
-  validMask |= (1 << s);
-  writeCopy();
-  Serial.print(F("SAVE slot ")); Serial.print(s);
-  Serial.print(F(": V=")); Serial.print(v);
-  Serial.print(F(" H="));  Serial.println(h);
+  if (motorActive) {
+    StopMotor();
+    motorActive = false;
+  }
+  if (Nv::save(s,v,h)) {
+    Serial.print(F("SAVE slot ")); Serial.println(s);
+  } else if (Nv::error) Serial.println(F("EEPROM fault"));
 }
 
 // ===================== состояние и контроль потенциометров =====================
@@ -670,7 +620,7 @@ uint8_t txCnt = 0;
 void sendFlags() {
   uint8_t buf[8] = { 0 };
   buf[0] = flags & 0xFF;
-  buf[1] = (flags >> 8) & 0xFF;
+  buf[1] = Nv::error ? 1 : 0;
   buf[COUNTER_BYTE] = txCnt++;         // счётчик кадра для R
   mcpModify(REG_CANCTRL, 0x10, 0x10);  // abort TX
   mcpModify(REG_CANCTRL, 0x10, 0x00);
