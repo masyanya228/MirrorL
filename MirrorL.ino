@@ -42,7 +42,6 @@ const uint8_t MOTOR_CFG = 0x21;
 MCP_CAN CAN1(CS1);
 
 // ===================== параметры =====================
-const unsigned long SAVE_DELAY_MS = 5000;       // ожидание перед записью Last/MR
 const unsigned long AUTO_TIMEOUT_MS = 12000;    // таймаут движения одной оси
 const unsigned long STALL_MS = 2500;            // нет изменения потенциометра
 const unsigned long SENS_MS = 10;               // период опроса потенциометров
@@ -68,8 +67,8 @@ const int8_t SIGN_V = (POT_CFG & 0x02) ? +1 : -1;  // true = UP
 const int8_t SIGN_H = (POT_CFG & 0x04) ? +1 : -1;  // true = RIGHT
 
 // ===================== типы =====================
-enum Slot  : uint8_t { S_M1, S_M2, S_LAST, S_MR };
-enum State : uint8_t { ST_IDLE, ST_JOY, ST_GOTO_MR, ST_GOTO_M, ST_GOTO_LAST };
+enum Slot : uint8_t { S_M1, S_M2 };
+enum State : uint8_t { ST_IDLE, ST_JOY, ST_GOTO_M, ST_RETURN_IDLE };
 enum Cause : uint8_t { C_RANGE = 1, C_DIR, C_RATE, C_STALL, C_TIMEOUT };
 enum Lvl   : uint8_t { L_GND, L_VCC, L_MID };
 enum Motor : uint8_t { M_STOP, M_V_FWD, M_V_REV, M_H_FWD, M_H_REV };
@@ -112,7 +111,7 @@ bool dbgActive = false;  // флаги M заменены командами и�
 unsigned long lastRx_M = 0;
 
 bool pR = false, pM1 = false, pM2 = false, pCancel = false;
-bool pSave1 = false, pSave2 = false, prevPerm = true;
+bool pSave1 = false, pSave2 = false;
 
 void applyFlags(uint16_t f) {
   mSET = f & (1 << 0);
@@ -126,7 +125,14 @@ void applyFlags(uint16_t f) {
   mDN = f & (1 << 8);
 }
 
+bool baselineReady = false;
+bool idleValid = false;
+uint8_t idlePos[2];
+bool waitRelease = false;
+bool adjustedOnR = false;
 void resetPermissions() {
+  baselineReady = false;
+  idleValid = false;
   accF = FLAGS_DEFAULT;
   applyFlags(accF);
   candCnt = 0;
@@ -146,7 +152,7 @@ uint16_t flags = 0;
 unsigned long lastTx = 0;
 
 // ===================== память (EEPROM) =====================
-// Две копии по 16 байт: 0..7 данные (V,H для M1,M2,Last,MR), 8 версия,
+// Две копии по 16 байт: 0..7 данные (V,H для M1,M2,резерв,резерв), 8 версия,
 // 9 статус (младшие 4 бита - валидность слотов, старшие - контрольная сумма).
 const uint8_t COPY_SIZE = 16;
 uint8_t mem[8];
@@ -185,7 +191,9 @@ void loadMemory() {
     return;
   }
   memcpy(mem, d[pick], 8);
-  validMask = vm[pick];
+  // Старые записи проверяем целиком, неиспользуемые слоты не переносим.
+  validMask = vm[pick] & 0x03;
+  memset(mem + 4, 0, 4);
   newestIdx = pick;
   newestVer = ver[pick];
 }
@@ -234,7 +242,7 @@ bool joySuccess = false;  // ручное движение с реальным �
 bool goodOn = false;
 unsigned long goodSince = 0;
 
-bool isGoto() { return st == ST_GOTO_MR || st == ST_GOTO_M || st == ST_GOTO_LAST; }
+bool isGoto() { return st == ST_GOTO_M || st == ST_RETURN_IDLE; }
 
 void clearDirs() { expDir[0] = expDir[1] = 0; }
 
@@ -259,7 +267,7 @@ bool readPots(uint8_t *val) {
 }
 
 // ===================== автодвижение (по одной оси: сначала V, потом H) =====================
-Slot autoSlot = S_LAST;
+Slot autoSlot = S_M1;
 uint8_t tgt[2];
 bool axDone[2];
 int8_t autoAx = -1;
@@ -267,33 +275,17 @@ bool autoFwd = false;
 unsigned long axStart = 0, stallT = 0;
 uint8_t stallRefVal = 0;
 
-bool savePending = false;
-Slot saveSel = S_LAST;
-unsigned long saveAt = 0;
-bool touchedLeft = false;
-
 void saveCurrent(uint8_t s) {
   if (fault || !rangeOk) return;
   commitSlot(s, cur[AX_V], cur[AX_H]);
 }
 
-void flushSave() {
-  if (!savePending) return;
-  savePending = false;
-  saveCurrent(saveSel);
-}
-
-void copyToLast(uint8_t sel) {
-  if (fault) return;
-  if (isValid(sel)) commitSlot(S_LAST, mem[sel * 2], mem[sel * 2 + 1]);
-}
-
 void enterFault(uint8_t cause, unsigned long now) {
   if (fault) return;
   fault = true;
+  idleValid = false;
   if (everReset && now - faultResetAt < REPEAT_WINDOW_MS) faultLocked = true;
   if (isGoto()) { clearDirs(); autoAx = -1; st = ST_IDLE; }
-  savePending = false;
   joySuccess = false;
   Serial.print(F("FAULT cause="));
   switch (cause) {
@@ -334,21 +326,19 @@ void selectAxis(unsigned long now) {
   }
 }
 
-void startAuto(State ns, uint8_t slot, unsigned long now) {
-  flushSave();
-  st = ns;
-  autoSlot = (Slot)slot;
-  for (uint8_t ax = 0; ax < 2; ax++) {
-    tgt[ax] = mem[slot * 2 + ax];
-    axDone[ax] = false;
-  }
-  autoAx = -1;
+void stopMotion() {
   clearDirs();
+  autoAx = -1;
+  st = ST_IDLE;
 }
 
-void goLast(unsigned long now) {
-  if (isValid(S_LAST)) startAuto(ST_GOTO_LAST, S_LAST, now);
-  else { clearDirs(); autoAx = -1; st = ST_IDLE; }
+void startAuto(State ns, const uint8_t *position) {
+  stopMotion();
+  st = ns;
+  for (uint8_t ax = 0; ax < 2; ax++) {
+    tgt[ax] = position[ax];
+    axDone[ax] = false;
+  }
 }
 
 void applyJoyDirs() {
@@ -399,14 +389,11 @@ void diagReset(uint8_t stage) {
 }
 
 void diagEnter(uint8_t stage) {
-  flushSave();
   StopMotor();
   motorActive = false;
   st = ST_IDLE;
   clearDirs();
   autoAx = -1;
-  savePending = false;
-  touchedLeft = false;
   joySuccess = false;
   resetPermissions();  // mP = true, остальные флаги M сброшены
   mLost = false;
@@ -426,13 +413,10 @@ void diagExit() {
   st = ST_IDLE;
   clearDirs();
   autoAx = -1;
-  savePending = false;
-  touchedLeft = false;
   joySuccess = false;
   goodOn = false;
   resetPermissions();
   pR = pM1 = pM2 = pCancel = pSave1 = pSave2 = false;
-  prevPerm = true;
   haveRx = false;
   linkDown = false;
   linkLostNow = false;
@@ -657,6 +641,16 @@ void parseFrame(uint32_t id, uint8_t len, const uint8_t *d) {
       accF = f;
       applyFlags(accF);
     }
+    // Первый устойчивый кадр задаёт исходные уровни без событий.
+    if (!baselineReady) {
+      pR = mR;
+      pM1 = mM1;
+      pM2 = mM2;
+      pSave1 = mSAVE1;
+      pSave2 = mSAVE2;
+      pCancel = mSETCANCEL;
+      baselineReady = true;
+    }
   }
 }
 
@@ -713,92 +707,59 @@ void sendDiag() {
 // ===================== машина состояний =====================
 void runFsm(unsigned long now) {
   bool perm = mR || mP;
-  bool permLost = prevPerm && !perm;
   bool rRise = mR && !pR;
   bool rFall = !mR && pR;
   bool cancelRise = mSETCANCEL && !pCancel;
   int8_t mSel = (mM1 && !pM1) ? S_M1 : ((mM2 && !pM2) ? S_M2 : -1);
-  bool joyAny = (joy != 0);
+  bool manual = joy != 0;
 
-  // сохранение M1/M2 по фронту
-  // SAVE запрещён во время автодвижения (фронт при этом не запоминается)
+  if (linkLostNow) {
+    stopMotion();
+    adjustedOnR = false;
+  }
   if (!isGoto()) {
-  if (mSAVE1 && !pSave1) saveCurrent(S_M1);
-  if (mSAVE2 && !pSave2) saveCurrent(S_M2);
+    if (mSAVE1 && !pSave1) saveCurrent(S_M1);
+    if (mSAVE2 && !pSave2) saveCurrent(S_M2);
   }
 
-  // 1. джойстик имеет высший приоритет: прерывает автодвижение всегда,
-  //    но двигает зеркало только при разрешении
-  if (joyAny) {
-    if (isGoto()) {
-      clearDirs();
-      autoAx = -1;
-      st = perm ? ST_JOY : ST_IDLE;
-      touchedLeft = false;
-    } else if (st == ST_IDLE && perm) {
+  // Idle существует только для одного цикла R. При быстром повторном
+  // включении R во время возврата сохраняем исходную цель.
+  if (rRise) {
+    bool returning = st == ST_RETURN_IDLE;
+    idleValid = !fault && rangeOk;
+    if (idleValid) memcpy(idlePos, returning ? tgt : cur, sizeof(idlePos));
+    adjustedOnR = returning;
+    stopMotion();
+  }
+
+  if (rFall) {
+    stopMotion();
+    waitRelease = manual;
+    if (idleValid && !fault && rangeOk && adjustedOnR) startAuto(ST_RETURN_IDLE, idlePos);
+    idleValid = false;
+  }
+  if (!manual) waitRelease = false;
+
+  if (manual && !waitRelease) {
+    if (st != ST_JOY) stopMotion();
+    if (perm) {
       st = ST_JOY;
-      touchedLeft = false;
-    }
-  }
-
-  // 2. ручное движение
-  if (st == ST_JOY) {
-    if (joyAny && perm) {
-      if (joyAxis >= 0) { touchedLeft = true; savePending = false; }
+      if (mR && joyAxis >= 0) adjustedOnR = true;
       applyJoyDirs();
-    } else {  // отпустили, ERR или потеря разрешения
-      clearDirs();
-      st = ST_IDLE;
-      if (touchedLeft) {
-        savePending = true;
-        saveSel = mR ? S_MR : S_LAST;
-        saveAt = now;
-        if (!perm) flushSave();
+    } else stopMotion();
+  } else {
+    if (st == ST_JOY) stopMotion();
+    if (st == ST_GOTO_M && (cancelRise || !mP || mR)) stopMotion();
+    if (!fault && !rFall && !linkLostNow) {
+      if (mSel >= 0 && mP && !mR && !mSETCANCEL && isValid(mSel)
+          && (st != ST_GOTO_M || mSel != autoSlot)) {
+        autoSlot = (Slot)mSel;
+        startAuto(ST_GOTO_M, mem + 2 * mSel);
       }
-      touchedLeft = false;
     }
   }
 
-  // 3. отложенная запись выполняется сразу при смене режима
-  if (permLost || linkLostNow || rRise || rFall) flushSave();
-
-  // 4. таймер записи Last/MR (только пока зеркало стоит)
-  if (st == ST_IDLE && savePending && now - saveAt >= SAVE_DELAY_MS) flushSave();
-
-  // 5. команды автодвижения (при аварии и при активном джойстике игнорируются)
-  if (!fault && !joyAny) {
-    switch (st) {
-      case ST_IDLE:
-        if (rRise) {
-          if (isValid(S_MR)) startAuto(ST_GOTO_MR, S_MR, now);
-        } else if (rFall && !linkLostNow) {
-          if (isValid(S_LAST)) startAuto(ST_GOTO_LAST, S_LAST, now);
-        } else if (mSel >= 0 && mP && !mR && isValid(mSel)) {   // M1/M2 только в P
-          startAuto(ST_GOTO_M, mSel, now);
-        }
-        break;
-
-      case ST_GOTO_MR:
-        if (rFall) goLast(now);
-        break;
-
-      case ST_GOTO_M:
-        if (permLost || linkLostNow) goLast(now);
-        else if (rRise) { if (isValid(S_MR)) startAuto(ST_GOTO_MR, S_MR, now); }
-        else if (cancelRise) { clearDirs(); autoAx = -1; st = ST_IDLE; }
-        else if (mSel >= 0 && mP && mSel != autoSlot && isValid(mSel)) startAuto(ST_GOTO_M, mSel, now);
-        break;
-
-      case ST_GOTO_LAST:
-        if (rRise) { if (isValid(S_MR)) startAuto(ST_GOTO_MR, S_MR, now); }
-        else if (mSel >= 0 && mP && !mR && isValid(mSel)) startAuto(ST_GOTO_M, mSel, now);
-        break;
-
-      default: break;
-    }
-  }
-
-  // 6. ведение автодвижения: смена оси, достижение цели, таймаут, застой
+  // Ведение автодвижения: смена оси, достижение цели, таймаут, застой
   if (isGoto()) {
     if (autoAx >= 0 && abs((int16_t)tgt[autoAx] - cur[autoAx]) <= TOL) {
       axDone[autoAx] = true;
@@ -829,7 +790,6 @@ void runFsm(unsigned long now) {
     }
   }
 
-  prevPerm = perm;
   pR = mR; pM1 = mM1; pM2 = mM2; pCancel = mSETCANCEL;
   pSave1 = mSAVE1; pSave2 = mSAVE2;
   linkLostNow = false;
@@ -993,7 +953,7 @@ void loop() {
   // биты 0..3 - правое зеркало (джойстик, только при mR или mP),
   // бит 4 - мотор левого зеркала включён, бит 5 - авария потенциометров,
   // бит 6 - недостоверный M, бит 7 - недостоверный сигнал джойстика
-  flags = ((mR || mP) ? (joy & 0x0F) : 0)
+  flags = ((mR || mP) && !waitRelease ? (joy & 0x0F) : 0)
           | (motorActive ? 0x10 : 0)
         | ((fault && !diagActive) ? 0x20 : 0)
         | (mLost ? 0x40 : 0)
